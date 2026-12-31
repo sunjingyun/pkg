@@ -199,6 +199,8 @@ export async function exec(
       : flags.noDictionary;
   }
 
+  params.bytecode = flags.bytecode;
+
   if (flags.sea) {
     if (inputJson || configJson) {
       // Enhanced SEA mode — use walker pipeline.

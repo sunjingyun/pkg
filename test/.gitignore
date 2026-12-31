@@ -1,1 +1,3 @@
 node_modules/
+!test-50-should-not-disclose-dependency-files/node_modules/
+!test-50-should-not-disclose-dependency-files/node_modules/**

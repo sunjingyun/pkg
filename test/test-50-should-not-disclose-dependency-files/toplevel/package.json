@@ -1,0 +1,5 @@
+{
+  "name": "toplevel-files-app",
+  "bin": "index.js",
+  "files": ["lib"]
+}

@@ -59,9 +59,9 @@ for (const pub of [false, true]) {
 
   assert.strictEqual(
     lines,
-    'connect.js = DISCLOSED code (with sources)\n' +
+    'connect.js = bytecode (no sources)\n' +
       'has-no-license.js = bytecode (no sources)\n' +
-      'has-permissive-license.js = DISCLOSED code (with sources)\n' +
+      'has-permissive-license.js = bytecode (no sources)\n' +
       'has-strict-license.js = bytecode (no sources)\n' +
       'package.json = DISCLOSED code (with sources)\n' +
       (pub

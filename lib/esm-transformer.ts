@@ -2,6 +2,8 @@ import * as babel from '@babel/parser';
 import traverse, { NodePath } from '@babel/traverse';
 import * as t from '@babel/types';
 import * as esbuild from 'esbuild';
+import { existsSync } from 'fs';
+import path from 'path';
 import { log } from './log';
 import { unlikelyJavascript } from './common';
 
@@ -217,11 +219,19 @@ function replaceImportMetaObject(code: string): string {
  * @param code - The CJS code after esbuild transformation
  * @returns Code with relative .mjs require paths rewritten to .js
  */
-export function rewriteMjsRequirePaths(code: string): string {
-  // Match require("./path.mjs") or require('../path.mjs') with relative paths only
+export function rewriteMjsRequirePaths(code: string, fromFile: string): string {
   return code.replace(
     /require\((["'])(\.\.?\/[^"']*?)\.mjs\1\)/g,
-    'require($1$2.js$1)',
+    (full, quote: string, relativePath: string) => {
+      const jsPath = path.resolve(
+        path.dirname(fromFile),
+        `${relativePath}.js`,
+      );
+      if (existsSync(jsPath)) {
+        return full;
+      }
+      return `require(${quote}${relativePath}.js${quote})`;
+    },
   );
 }
 

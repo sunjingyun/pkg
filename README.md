@@ -43,6 +43,13 @@ pkg [options] <input>
     --public             speed up and disclose the sources of top-level project
     --public-packages    force specified packages to be considered public
     --no-bytecode        skip bytecode generation and include source files as plain js
+    --protect-sources    reject incompatible source disclosure options
+    --no-protect-sources restore legacy asset and package files handling
+    --source-allowlist   comma-separated project-relative JS asset patterns
+    --strict-bytecode    fail on missing required modules, unexpected source or bytecode errors
+    --strict-esm         reject unsafe top-level await and failed ESM conversions
+    --verify-resolution  compare resolved paths with the base Node executable
+    --report <file>      write a JSON dependency and output report
     --no-native-build    skip native addons build
     --no-signature       skip signature of the final executable on macos
     --no-dict            comma-separated list of packages names to ignore dictionaries. Use --no-dict * to disable all dictionaries
@@ -174,12 +181,40 @@ you target (see [Targets](#targets)), i.e. be already transpiled.
 
 ### Assets
 
-`assets` is a [glob](https://github.com/sindresorhus/globby)
-or list of globs. Files specified as `assets` will be packaged
-into executable as raw content without modifications. Javascript
-files may also be specified as `assets`. Their sources will
-not be stripped as it improves execution performance of the
-files and simplifies debugging.
+Use `pkg.assets` for data files. Traditional bytecode builds protect JavaScript
+by default. A broad asset glob such as `modules/**` compiles application JavaScript
+as bytecode. A top-level glob over `node_modules` collects data files and leaves
+JavaScript selection to module resolution, `scripts`, and `includeModules`.
+Use `scripts` for dynamically loaded modules that the walker cannot discover.
+
+Files served to browsers or read as text need their original source. Name an
+application file literally in the top-level assets list, or use
+`sourceAllowlist` to authorize specific JS files matched by asset globs.
+The allowlist alone does not add files. Patterns are relative to the top-level
+configuration directory and must match both the logical and real file paths.
+The project root is canonicalized before matching. If a build wrapper forwards
+only `assets`, list the browser script alongside the glob, for example
+`["modules/oauth2/**/**", "modules/oauth2/public/oauth2/authorize.js"]`.
+
+```json
+{
+  "pkg": {
+    "assets": ["modules/oauth2/public/**", "modules/oauth2/view/**"],
+    "sourceAllowlist": ["modules/oauth2/public/oauth2/authorize.js"]
+  }
+}
+```
+
+Dependency manifests cannot grant themselves an exception. Built-in dictionaries
+may declare JS assets for packages that read source at runtime, such as
+`uglify-js`. Check `sourceAudit` in the build report for these exceptions.
+
+Protected builds exclude TypeScript, JSX, Flow declarations, tsbuildinfo and map
+files, and strip inline source map directives in JS and CSS after transforms.
+The dependency `files` scan skips likely alternate releases, test and example
+scripts. Direct references and explicit `scripts` can still select these JS
+files. Review `filtered` to see which collection paths were skipped. A file
+skipped by one glob can still appear in `outputs` through another reference.
 
 See also
 [Detecting assets in source code](#detecting-assets-in-source-code) and
@@ -242,16 +277,70 @@ the executable file. If you're on \*nix machine and would like an example, run
 `pkg` with the `--no-bytecode` flag, and use the GNU strings tool on the
 output. You then should be able to grep your source code.
 
-#### Other considerations
+#### Checking traditional bytecode builds
 
-Specifying `--no-bytecode` will fail if there are any packages in your project that aren't explicitly marked
-as public by the `license` in their `package.json`.
-By default, `pkg` will check the license of each package and make sure that stuff that isn't meant for the public will
-only be included as bytecode.
+By default, JavaScript dependencies use bytecode regardless of their license.
+Use `pkg.assets` for files read as data, `--public` for application source or
+`--public-packages` for selected dependency sources. `--no-bytecode` includes
+source for private packages too.
 
-If you do require building pkg binaries for other architectures and/or depend on a package with a broken
-`license` in its `package.json`, you can override this behaviour by either explicitly whitelisting packages to be public
-using `--public-packages "packageA,packageB"` or setting all packages to public using `--public-packages "*"`
+Explicit `--protect-sources` (or `protectSources: true`) also rejects
+`--public`, `--public-packages`, `--no-bytecode`, SEA and source fallback.
+Use `--no-protect-sources` for legacy asset handling. This opt-out is required
+for `--fallback-to-source` and cannot be combined with strict bytecode.
+SEA and no-bytecode builds retain their own source handling by default.
+
+```sh
+pkg . --target node24.18.0-linux-x64 --verify-resolution --report build/pkg-report.json
+pkg . --target node24.18.0-linux-x64 --strict-bytecode --report build/pkg-report.json
+```
+
+- `--verify-resolution` checks literal references and explicit includes in a
+  separate process using the build host's pkg-fetch fabricator. It compares
+  `createRequire().resolve()` and `import.meta.resolve()` with the corresponding
+  walker decisions without executing the application. Differences are warnings.
+  The probe sees the installed files before dictionary patches. Run it on the
+  deployment platform to check platform-specific installations.
+- `--report` writes a local JSON file with the entrypoint, dependency edges,
+  ignored files, transformations, resolution differences, source disclosures,
+  output stores and byte counts per target. The producer audits source entries
+  as it writes the virtual filesystem, including compressed entries and aliases.
+  The audit covers source file paths and store types. Arbitrary data files,
+  embedded strings and changes by post-build tools are outside its scope.
+  Check `failures` for bytecode
+  fallback and skipped files. Reports include local paths and may include
+  dynamic expressions. Keep them outside distributed assets.
+- `--strict-esm` rejects top-level await and failed ESM conversions.
+  `--strict-bytecode` includes this check and rejects parse errors, missing
+  required literal modules, unexpected source files and failed V8 compilation.
+  Optional references, dependency metadata probes and unknown dynamic expressions
+  do not by themselves fail the build. Explicit assets and public source are allowed.
+  Strict bytecode cannot be combined with `--no-bytecode` or `--fallback-to-source`.
+  These four options apply to traditional builds only.
+
+The corresponding configuration keys are `verifyResolution`, `report`,
+`strictEsm` and `strictBytecode`. Declare runtime-selected dependencies with
+`pkg.includeModules` or the same option on `exec()`.
+
+```json
+{
+  "pkg": {
+    "includeModules": [
+      "optional-require",
+      { "from": "optional-require", "modules": ["require-at"] }
+    ]
+  }
+}
+```
+
+A string resolves from the entrypoint. A grouped entry resolves from the real
+entry file of the named package, including a symlinked workspace. Missing explicit
+includes fail the build if neither the import nor the require branch resolves.
+For conditional exports, pkg collects both available entries. Literal imports
+and literal `import.meta.resolve()` calls use import conditions. For variable
+`import(name)` and `import.meta.resolve(name)`, declare each possible package
+specifier in `includeModules` from the relevant dependency scope. Undeclared
+names fall back to CommonJS resolution after conversion.
 
 ### Build
 

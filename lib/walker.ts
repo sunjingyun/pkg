@@ -23,10 +23,20 @@ import {
 } from './common';
 
 import { pc } from './colors';
+import {
+  allowSources,
+  alternateDistribution,
+  isDevelopmentFile,
+  isScript,
+} from './source-policy';
 import { follow } from './follow';
 import { log, wasReported } from './log';
 import * as detector from './detector';
-import { transformESMtoCJS, rewriteMjsRequirePaths } from './esm-transformer';
+import {
+  prepareImports,
+  transformESMtoCJS,
+  rewriteMjsRequirePaths,
+} from './esm-transformer';
 import {
   ConfigDictionary,
   FileRecord,
@@ -55,6 +65,7 @@ interface Derivative {
   mustExclude?: boolean;
   aliasType: number;
   fromDependencies?: boolean;
+  kind?: 'import' | 'dynamic-import' | 'include';
 }
 
 // Note: as a developer, you can set the PKG_STRICT_VER variable.
@@ -177,6 +188,7 @@ function stepDetect(
   record: FileRecord,
   marker: Marker,
   derivatives: Derivative[],
+  params: WalkerParams,
 ) {
   let { body = '' } = record;
 
@@ -216,6 +228,12 @@ function stepDetect(
             return false;
           }
 
+          params.report?.edges.push({
+            importer: record.file,
+            specifier: d.alias,
+            kind: 'dynamic',
+            optional: Boolean(d.mayExclude || trying),
+          });
           const debug = !toplevel || d.mayExclude || trying;
           const level = debug ? 'debug' : 'warn';
           log[level](`Cannot resolve '${d.alias}'`, [
@@ -259,6 +277,7 @@ function stepDetect(
       },
       record.file,
       isESMFile(record.file),
+      params.strictBytecode,
     );
   } catch (error) {
     log.error((error as Error).message, record.file);
@@ -300,6 +319,38 @@ async function findCommonJunctionPoint(file: string, realFile: string) {
 }
 
 class Walker {
+  private includedImports = new Map<string, Set<string>>();
+
+  private async importTargets(importer: string) {
+    const targets: [string, string][] = [];
+    const basedir = path.dirname(importer);
+    for (const [alias, files] of this.includedImports) {
+      let resolved;
+      try {
+        resolved = await follow(alias, {
+          basedir,
+          kind: 'dynamic-import',
+          extensions: MODULE_RESOLVE_EXTENSIONS,
+          conditions: this.params.conditions,
+          moduleSync: this.params.moduleSync,
+        });
+      } catch {
+        continue;
+      }
+      if (!files.has(resolved)) continue;
+      const relative = path
+        .relative(basedir, resolved)
+        .split(path.sep)
+        .join('/');
+      if (!path.isAbsolute(relative))
+        targets.push([
+          alias,
+          relative.startsWith('../') ? relative : './' + relative,
+        ]);
+    }
+    return targets;
+  }
+
   private params: WalkerParams;
 
   private symLinks: SymLinks;
@@ -312,7 +363,10 @@ class Walker {
 
   private dictionary: ConfigDictionary;
 
-  private assetFiles: Set<string>;
+  private assetFiles = new Map<string, FileRecord['disclosure']>();
+  private builtinAssets = new WeakSet<object>();
+  private allowedSource = (_file: string) => false;
+  private protectedBuild = false;
 
   constructor() {
     this.tasks = [];
@@ -321,7 +375,6 @@ class Walker {
     this.patches = {};
     this.params = {};
     this.symLinks = {};
-    this.assetFiles = new Set();
   }
 
   private bytecodeEnabled() {
@@ -335,23 +388,36 @@ class Walker {
     );
   }
 
-  private rememberAsset(file: string) {
-    this.assetFiles.add(file);
-    this.assetFiles.add(toNormalizedRealPath(file));
+  private assetDisposition(file: string, marker: Marker, exact: boolean) {
+    if (!this.protectedBuild) return 'legacy';
+    if (!isScript(file)) return 'asset';
+    const real = toNormalizedRealPath(file);
+    if (this.allowedSource(file) && this.allowedSource(real))
+      return 'allowlist';
+    const config = marker.config?.pkg;
+    if (config && this.builtinAssets.has(config)) {
+      const relative = path.relative(toNormalizedRealPath(marker.base), real);
+      if (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative))
+        return 'dictionary';
+    }
+    const dependency = path
+      .relative(marker.base, file)
+      .split(path.sep)
+      .includes('node_modules');
+    if (marker.toplevel && dependency && !exact) return 'defer';
+    if (marker.toplevel && !dependency && exact && file === real)
+      return 'asset';
+    return 'compile';
   }
 
   private resolveFileStore(file: string) {
-    if (
-      this.bytecodeEnabled() &&
-      (isDotJS(file) || file.endsWith('.mjs')) &&
-      !this.isAssetFile(file)
-    ) {
+    if (this.bytecodeEnabled() && isScript(file) && !this.isAssetFile(file)) {
       return STORE_BLOB;
     }
     return STORE_CONTENT;
   }
 
-  appendRecord({ file, store }: Task) {
+  appendRecord({ file, store, reason }: Task) {
     if (this.records[file]) {
       return;
     }
@@ -367,7 +433,7 @@ class Walker {
       }
     }
 
-    this.records[file] = { file };
+    this.records[file] = { file, reason };
   }
 
   private append(task: Task) {
@@ -452,6 +518,11 @@ class Walker {
     });
   }
 
+  private ignored(file: string) {
+    const { ignore } = pkgOptions.get();
+    return ignore && picomatch.isMatch(file, ignore, { windows: win32 });
+  }
+
   async appendBlobOrContent(task: Task) {
     if (strictVerify) {
       assert(task.file === normalizePath(task.file));
@@ -467,21 +538,32 @@ class Walker {
     assert(typeof task.file === 'string');
     const realFile = toNormalizedRealPath(task.file);
 
-    const { ignore } = pkgOptions.get();
-    if (ignore) {
-      // check if the file matches one of the ignore regex patterns
-      const match = picomatch.isMatch(realFile, ignore, {
-        windows: win32,
+    if (
+      this.protectedBuild &&
+      (isDevelopmentFile(task.file) || isDevelopmentFile(realFile))
+    ) {
+      this.params.report?.filtered.push({
+        file: task.file,
+        reason: 'development',
       });
-
-      if (match) {
-        log.debug(
-          `Ignoring file: ${realFile} due to top level config ignore pattern`,
-        );
-        return;
-      }
+      return;
+    }
+    if (this.ignored(realFile)) {
+      this.params.report?.ignored.push(realFile);
+      log.debug(
+        `Ignoring file: ${realFile} due to top level config ignore pattern`,
+      );
+      return;
     }
 
+    if (
+      this.protectedBuild &&
+      isScript(realFile) &&
+      !isScript(task.file) &&
+      task.store === STORE_CONTENT
+    ) {
+      throw new Error(`Non-script asset points to JavaScript: ${task.file}`);
+    }
     if (realFile === task.file) {
       this.append(task);
       return;
@@ -509,7 +591,7 @@ class Walker {
           const stat = await fs.stat(script);
 
           if (stat.isFile()) {
-            if (!isDotJS(script) && !isDotJSON(script) && !isDotNODE(script)) {
+            if (!isScript(script) && !isDotJSON(script) && !isDotNODE(script)) {
               log.warn("Non-javascript file is specified in 'scripts'.", [
                 'Pkg will probably fail to parse. Specify *.js in glob.',
                 script,
@@ -529,6 +611,9 @@ class Walker {
       let { assets } = pkgConfig;
 
       if (assets) {
+        const literal = new Set(
+          [assets].flat().map((item) => normalizePath(path.join(base, item))),
+        );
         assets = expandFiles(assets, base);
 
         for (const asset of assets) {
@@ -537,11 +622,26 @@ class Walker {
 
           if (stat.isFile()) {
             const assetFile = normalizePath(asset);
-            this.rememberAsset(assetFile);
+            const action = this.assetDisposition(
+              assetFile,
+              marker,
+              literal.has(assetFile),
+            );
+            if (action === 'defer') {
+              this.params.report?.filtered.push({
+                file: assetFile,
+                reason: 'dependency-asset',
+              });
+              continue;
+            }
+            if (action !== 'compile') {
+              this.assetFiles.set(assetFile, action);
+              this.assetFiles.set(toNormalizedRealPath(assetFile), action);
+            }
             await this.appendBlobOrContent({
               file: assetFile,
               marker,
-              store: STORE_CONTENT,
+              store: action === 'compile' ? STORE_BLOB : STORE_CONTENT,
               reason: configPath,
             });
           }
@@ -552,9 +652,20 @@ class Walker {
 
       if (files) {
         files = expandFiles(files, base);
+        const skipAlternate =
+          this.protectedBuild && !marker.toplevel
+            ? alternateDistribution(base, config, files)
+            : undefined;
 
         for (let file of files) {
           file = normalizePath(file);
+          if (isScript(file) && skipAlternate?.(file)) {
+            this.params.report?.filtered.push({
+              file,
+              reason: 'alternate-distribution',
+            });
+            continue;
+          }
           const stat = await fs.stat(file);
 
           if (stat.isFile()) {
@@ -757,6 +868,12 @@ class Walker {
       ]);
     }
 
+    this.params.report?.edges.push({
+      importer: record.file,
+      specifier: derivative.alias,
+      kind: 'relative',
+      resolved: stat?.isFile() ? file : undefined,
+    });
     if (stat && stat.isFile()) {
       await this.appendBlobOrContent({
         file,
@@ -771,6 +888,7 @@ class Walker {
     record: FileRecord,
     marker: Marker,
     derivative: Derivative,
+    includeAlternative = false,
   ) {
     const newPackages: { packageJson: string; marker?: Marker }[] = [];
 
@@ -781,6 +899,10 @@ class Walker {
 
     const catchPackageFilter = (config: PackageJson, base: string) => {
       const newPackage = newPackages[newPackages.length - 1];
+      if (newPackage.packageJson === marker.configPath) {
+        newPackage.marker = marker;
+        return;
+      }
       newPackage.marker = {
         config,
         configPath: newPackage.packageJson,
@@ -792,9 +914,15 @@ class Walker {
     let failure: Error | undefined;
 
     const basedir = path.dirname(record.file);
+    const context = {
+      basedir,
+      kind: derivative.kind === 'include' ? undefined : derivative.kind,
+      moduleSync: this.params.moduleSync,
+      conditions: this.params.conditions,
+    };
     try {
       newFile = await follow(derivative.alias, {
-        basedir,
+        ...context,
         // default is extensions: ['.js'], but
         // it is not enough because 'typos.json'
         // is not taken in require('./typos')
@@ -808,14 +936,38 @@ class Walker {
       failure = error as Error;
     }
 
+    this.params.report?.edges.push({
+      importer: record.file,
+      specifier: derivative.alias,
+      kind:
+        derivative.kind ??
+        (derivative.fromDependencies ? 'dependency' : 'require'),
+      resolved: newFile || undefined,
+      optional: includeAlternative && failure ? true : derivative.mayExclude,
+      error: failure?.message,
+    });
+
+    const required =
+      derivative.kind === 'include' ||
+      includeAlternative ||
+      (this.params.strictBytecode &&
+        !derivative.mayExclude &&
+        !derivative.fromDependencies);
     if (failure) {
+      if (includeAlternative) return;
+      if (required) {
+        throw new Error(
+          `Cannot resolve ${derivative.alias} from ${record.file}: ${failure.message}`,
+        );
+      }
       const { toplevel } = marker;
       const mainNotFound =
         newPackages.length > 0 && !newPackages[0].marker?.config?.main;
       const debug =
         !toplevel ||
         derivative.mayExclude ||
-        (mainNotFound && derivative.fromDependencies);
+        (derivative.fromDependencies &&
+          (mainNotFound || derivative.alias.endsWith('/package.json')));
       const level = debug ? 'debug' : 'warn';
 
       if (mainNotFound) {
@@ -831,6 +983,22 @@ class Walker {
       return;
     }
 
+    if (isBuiltin(newFile)) return newFile;
+    if (
+      this.protectedBuild &&
+      isDevelopmentFile(newFile) &&
+      !derivative.mayExclude &&
+      !derivative.fromDependencies
+    ) {
+      throw new Error(
+        `Required development file ${newFile} from ${record.file} is excluded`,
+      );
+    }
+    if (required && this.ignored(toNormalizedRealPath(newFile))) {
+      throw new Error(
+        `Required module ${newFile} from ${record.file} is ignored`,
+      );
+    }
     let newPackageForNewRecords;
 
     for (const newPackage of newPackages) {
@@ -838,7 +1006,7 @@ class Walker {
 
       try {
         newFile2 = await follow(derivative.alias, {
-          basedir: path.dirname(record.file),
+          ...context,
           extensions: MODULE_RESOLVE_EXTENSIONS,
           ignoreFile: newPackage.packageJson,
         });
@@ -849,7 +1017,7 @@ class Walker {
         // not setting is enough
       }
 
-      if (newFile2 !== newFile) {
+      if (newFile2 !== newFile || derivative.alias.startsWith('#')) {
         newPackageForNewRecords = newPackage;
         break;
       }
@@ -869,7 +1037,11 @@ class Walker {
         );
         const isInMarkerBase = marker.base && file.startsWith(marker.base);
 
-        if (isInNodeModules || isInMarkerBase) {
+        if (
+          isInNodeModules ||
+          isInMarkerBase ||
+          newPackage === newPackageForNewRecords
+        ) {
           await this.appendBlobOrContent({
             file,
             marker: newPackage.marker,
@@ -896,6 +1068,7 @@ class Walker {
       store: STORE_BLOB,
       reason: record.file,
     });
+    return newFile;
   }
 
   async stepDerivatives(
@@ -963,6 +1136,13 @@ class Walker {
       }
     }
 
+    if (store === STORE_CONTENT) {
+      if (this.assetFiles.has(record.file))
+        record.disclosure = this.assetFiles.get(record.file);
+      else if (marker.public) record.disclosure = 'public';
+      else if (this.params.bytecode === false)
+        record.disclosure = 'no-bytecode';
+    }
     const needsSeaRead = this.needsSeaRead(record);
 
     if (
@@ -1063,6 +1243,7 @@ class Walker {
         }
       }
 
+      let preparedReferences: Set<string> | undefined;
       // Transform ESM to CJS before bytecode compilation
       // Check all JS-like files (.js, .mjs, .cjs) but only transform ESM ones
       if (
@@ -1071,13 +1252,69 @@ class Walker {
         record.body &&
         (isDotJS(record.file) || record.file.endsWith('.mjs'))
       ) {
-        if (isESMFile(record.file)) {
+        const esm = isESMFile(record.file);
+        const source = record.body.toString('utf8');
+        const prepared = await prepareImports(
+          source,
+          esm,
+          async (alias, kind, mayExclude) => {
+            const file = await this.stepDerivatives_ALIAS_AS_RESOLVABLE(
+              record,
+              marker,
+              {
+                alias,
+                kind,
+                mayExclude,
+                aliasType: ALIAS_AS_RESOLVABLE,
+              },
+            );
+            if (file && isBuiltin(file)) return file;
+            preparedReferences ??= new Set();
+            if (!file) return;
+            if (alias.startsWith('.')) {
+              preparedReferences.add(alias);
+              return;
+            }
+            const relative = path
+              .relative(path.dirname(record.file), file)
+              .split(path.sep)
+              .join('/');
+            if (path.isAbsolute(relative)) return;
+            const specifier = relative.startsWith('../')
+              ? relative
+              : './' + relative;
+            preparedReferences.add(specifier);
+            return specifier;
+          },
+          () =>
+            this.params.report?.edges.push({
+              importer: record.file,
+              kind: 'dynamic',
+              specifier: 'import(...)',
+            }),
+          () => this.importTargets(record.file),
+          Boolean(this.params.strictBytecode || this.params.strictEsm),
+          record.file,
+        );
+        if (prepared !== source) {
+          record.body = Buffer.from(prepared);
+          if (!esm) this.params.report?.transformations.push(record.file);
+        }
+        if (esm) {
           try {
             const result = transformESMtoCJS(
-              record.body.toString('utf8'),
+              prepared,
               record.file,
+              this.params.strictEsm || this.params.strictBytecode,
             );
+            if (
+              !result.isTransformed &&
+              (this.params.strictEsm || this.params.strictBytecode)
+            ) {
+              throw new Error('ESM transformation failed');
+            }
             if (result.isTransformed) {
+              this.params.report?.transformations.push(record.file);
               record.body = Buffer.from(result.code, 'utf8');
               // Mark .mjs files as transformed so packer can rename them to .js
               if (record.file.endsWith('.mjs')) {
@@ -1096,8 +1333,15 @@ class Walker {
 
       if (store === STORE_BLOB || needsSeaRead) {
         const derivatives2: Derivative[] = [];
-        stepDetect(record, marker, derivatives2);
-        await this.stepDerivatives(record, marker, derivatives2);
+        stepDetect(record, marker, derivatives2, this.params);
+        const references = preparedReferences
+          ? derivatives2.filter(
+              (edge) =>
+                edge.aliasType !== ALIAS_AS_RESOLVABLE ||
+                !preparedReferences?.has(edge.alias),
+            )
+          : derivatives2;
+        await this.stepDerivatives(record, marker, references);
 
         // After dependencies are resolved, rewrite .mjs require paths to .js
         // since the packer renames .mjs files to .js in the snapshot.
@@ -1213,6 +1457,7 @@ class Walker {
         }
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const config = require(path.join(dd, file));
+        if (config.pkg?.assets) this.builtinAssets.add(config.pkg);
         this.dictionary[name] = config;
       }
     }
@@ -1239,11 +1484,31 @@ class Walker {
     params: WalkerParams,
   ) {
     this.params = params;
+    marker = {
+      ...marker,
+      base: toNormalizedRealPath(marker.base),
+      configPath: toNormalizedRealPath(marker.configPath),
+    };
+    entrypoint = toNormalizedRealPath(entrypoint);
+    this.protectedBuild =
+      this.bytecodeEnabled() && params.protectSources !== false;
+    const rules =
+      params.sourceAllowlist ?? marker.config?.pkg?.sourceAllowlist ?? [];
+    this.allowedSource = allowSources(
+      marker.base,
+      Array.isArray(rules) ? rules : [rules],
+    );
+    if (params.report) params.report.entrypoint = entrypoint;
     this.symLinks = {};
 
     await this.readDictionary(marker);
 
-    entrypoint = normalizePath(entrypoint);
+    if (this.protectedBuild && isDevelopmentFile(entrypoint)) {
+      throw new Error(`Unsupported development entry: ${entrypoint}`);
+    }
+    if (params.strictBytecode && this.ignored(entrypoint)) {
+      throw new Error(`Entry point is ignored: ${entrypoint}`);
+    }
 
     await this.appendBlobOrContent({
       file: entrypoint,
@@ -1252,12 +1517,52 @@ class Walker {
     });
 
     if (addition) {
-      addition = normalizePath(addition);
+      addition = toNormalizedRealPath(addition);
       await this.appendBlobOrContent({
         file: addition,
         marker,
         store: STORE_CONTENT,
       });
+    }
+
+    for (const include of params.includeModules ?? []) {
+      const context =
+        typeof include === 'string'
+          ? entrypoint
+          : toNormalizedRealPath(
+              await follow(include.from, {
+                basedir: path.dirname(entrypoint),
+                extensions: MODULE_RESOLVE_EXTENSIONS,
+                moduleSync: params.moduleSync,
+                conditions: params.conditions,
+              }),
+            );
+      for (const alias of typeof include === 'string'
+        ? [include]
+        : include.modules) {
+        if (isBuiltin(alias)) continue;
+        const imported = await this.stepDerivatives_ALIAS_AS_RESOLVABLE(
+          { file: context },
+          marker,
+          { alias, kind: 'dynamic-import', aliasType: ALIAS_AS_RESOLVABLE },
+          true,
+        );
+        if (imported && !isBuiltin(imported)) {
+          const files = this.includedImports.get(alias) ?? new Set<string>();
+          files.add(imported);
+          this.includedImports.set(alias, files);
+        }
+        await this.stepDerivatives_ALIAS_AS_RESOLVABLE(
+          { file: context },
+          marker,
+          {
+            alias,
+            kind: 'include',
+            aliasType: ALIAS_AS_RESOLVABLE,
+          },
+          Boolean(imported),
+        );
+      }
     }
 
     const { tasks } = this;

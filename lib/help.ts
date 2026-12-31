@@ -19,8 +19,15 @@ export default function help() {
     --public             speed up and disclose the sources of top-level project
     --public-packages    force specified packages to be considered public
     --no-bytecode        skip bytecode generation and include source files as plain js
+    --protect-sources    enforce bytecode protection and reject public source options
+    --no-protect-sources restore legacy asset and package files handling
+    --source-allowlist   comma-separated project-relative JS asset patterns
+    --strict-bytecode    fail on missing required modules, unexpected JS sources or bytecode errors
+    --strict-esm         reject top-level await and failed ESM conversions
+    --verify-resolution  compare module paths with the base Node binary
+    --report <file>      write a JSON dependency, resolution and output report
     --no-native-build    skip native addons build
-    --fallback-to-source if bytecode generation fails for a file, ship it as plain source instead of skipping it
+    --fallback-to-source ship source on bytecode failure (requires --no-protect-sources)
     --no-dict            comma-separated list of packages names to ignore dictionaries. Use --no-dict * to disable all dictionaries
     -C, --compress       [default=None] compression algorithm = Brotli, GZip, or Zstd (Zstd requires Node.js >= 22.15)
     --signature          enable macOS binary signing (default; use to override signature:false in config)

@@ -2,6 +2,7 @@ import * as babel from '@babel/parser';
 import traverse, { NodePath } from '@babel/traverse';
 import * as t from '@babel/types';
 import * as esbuild from 'esbuild';
+import { isBuiltin } from 'module';
 import { existsSync } from 'fs';
 import path from 'path';
 import { log } from './log';
@@ -28,45 +29,6 @@ const ASYNC_IIFE_WRAPPER = {
 };
 
 /**
- * Check if code contains import.meta usage
- *
- * @param code - The ESM source code to check
- * @returns true if import.meta is used, false otherwise
- */
-function hasImportMeta(code: string): boolean {
-  try {
-    const ast = babel.parse(code, {
-      sourceType: 'module',
-      plugins: ['decorators-legacy'],
-    });
-
-    if (!ast) {
-      return false;
-    }
-
-    let found = false;
-
-    traverse(ast as t.File, {
-      // Detect import.meta usage
-      MetaProperty(path: NodePath<t.MetaProperty>) {
-        if (
-          path.node.meta.name === 'import' &&
-          path.node.property.name === 'meta'
-        ) {
-          found = true;
-          path.stop(); // Stop traversal once found
-        }
-      },
-    });
-
-    return found;
-  } catch (_error) {
-    // If we can't parse, assume no import.meta
-    return false;
-  }
-}
-
-/**
  * Detect ESM features that require special handling or cannot be transformed
  * These include:
  * - Top-level await (can be handled with async IIFE wrapper)
@@ -81,6 +43,8 @@ function detectESMFeatures(
   code: string,
   filename: string,
 ): {
+  moduleExports: boolean;
+  usesImportMeta: boolean;
   topLevelAwait: UnsupportedFeature[];
   unsupportedFeatures: UnsupportedFeature[];
 } | null {
@@ -94,10 +58,21 @@ function detectESMFeatures(
       return null;
     }
 
+    let moduleExports = false;
+    let usesImportMeta = false;
     const topLevelAwait: UnsupportedFeature[] = [];
     const unsupportedFeatures: UnsupportedFeature[] = [];
 
     traverse(ast as t.File, {
+      MetaProperty({ node }) {
+        if (node.meta.name === 'import' && node.property.name === 'meta')
+          usesImportMeta = true;
+      },
+      ExportSpecifier({ node }) {
+        if (t.isStringLiteral(node.exported, { value: 'module.exports' })) {
+          moduleExports = true;
+        }
+      },
       // Detect top-level await - can be handled with async IIFE wrapper
       AwaitExpression(path: NodePath<t.AwaitExpression>) {
         // Check if await is at top level (not inside a function)
@@ -158,7 +133,12 @@ function detectESMFeatures(
       },
     });
 
-    return { topLevelAwait, unsupportedFeatures };
+    return {
+      moduleExports,
+      usesImportMeta,
+      topLevelAwait,
+      unsupportedFeatures,
+    };
   } catch (error) {
     // If we can't parse, return null to let the transform attempt proceed
     log.debug(
@@ -193,6 +173,10 @@ function replaceImportMetaObject(code: string): string {
   // We need to replace this with a proper implementation
   // Note: We use getters to ensure values are computed at runtime in the correct context
   const shimImplementation = `const import_meta = {
+  resolve(id) {
+    if (require('module').isBuiltin(id)) return id.startsWith('node:') ? id : 'node:' + id;
+    return require('url').pathToFileURL(require.resolve(id)).href;
+  },
   get url() {
     return require('url').pathToFileURL(__filename).href;
   },
@@ -223,10 +207,7 @@ export function rewriteMjsRequirePaths(code: string, fromFile: string): string {
   return code.replace(
     /require\((["'])(\.\.?\/[^"']*?)\.mjs\1\)/g,
     (full, quote: string, relativePath: string) => {
-      const jsPath = path.resolve(
-        path.dirname(fromFile),
-        `${relativePath}.js`,
-      );
+      const jsPath = path.resolve(path.dirname(fromFile), `${relativePath}.js`);
       if (existsSync(jsPath)) {
         return full;
       }
@@ -247,6 +228,7 @@ export function rewriteMjsRequirePaths(code: string, fromFile: string): string {
 export function transformESMtoCJS(
   code: string,
   filename: string,
+  strict = false,
 ): TransformResult {
   // Skip files that are unlikely to be JavaScript (e.g., .d.ts, .json, .css)
   // to avoid Babel parse errors
@@ -300,6 +282,12 @@ export function transformESMtoCJS(
     esmFeatures &&
     esmFeatures.topLevelAwait &&
     esmFeatures.topLevelAwait.length > 0;
+
+  if (hasTopLevelAwait) {
+    const message = `Top-level await in ${filename} cannot preserve synchronous initialization`;
+    if (strict) throw new Error(message);
+    log.warn(message);
+  }
 
   let codeToTransform = code;
 
@@ -368,7 +356,9 @@ export function transformESMtoCJS(
         });
 
         // Reconstruct: imports at top, then async IIFE wrapping the rest
-        codeToTransform = `${imports.join('\n')}\n${ASYNC_IIFE_WRAPPER.prefix}${rest.join('\n')}${ASYNC_IIFE_WRAPPER.suffix}`;
+        codeToTransform = `${imports.join('\n')}\n${
+          ASYNC_IIFE_WRAPPER.prefix
+        }${rest.join('\n')}${ASYNC_IIFE_WRAPPER.suffix}`;
 
         log.debug(
           `Wrapping ${filename} in async IIFE with imports extracted to top level`,
@@ -396,15 +386,13 @@ export function transformESMtoCJS(
     }
   }
 
-  // Check if code uses import.meta before transformation
-  const usesImportMeta = hasImportMeta(code);
-
   try {
     // Build esbuild options
     const esbuildOptions: esbuild.TransformOptions = {
       loader: 'js',
       format: 'cjs',
       target: 'node20',
+      supported: { 'dynamic-import': false },
       sourcemap: false,
       minify: false,
       keepNames: true,
@@ -422,7 +410,10 @@ export function transformESMtoCJS(
 
     // Inject import.meta shims after esbuild transformation if needed
     let finalCode = result.code;
-    if (usesImportMeta) {
+    if (esmFeatures?.moduleExports) {
+      finalCode += '\nmodule.exports = module.exports["module.exports"];\n';
+    }
+    if (esmFeatures?.usesImportMeta) {
       finalCode = replaceImportMetaObject(finalCode);
     }
 
@@ -441,4 +432,127 @@ export function transformESMtoCJS(
       isTransformed: false,
     };
   }
+}
+
+export async function prepareImports(
+  code: string,
+  esm: boolean,
+  resolve: (
+    specifier: string,
+    kind: 'import' | 'dynamic-import',
+    optional: boolean,
+  ) => Promise<string | undefined>,
+  dynamic: () => void,
+  targets: () => Promise<[string, string][]>,
+  strict: boolean,
+  filename: string,
+) {
+  if (!esm && !/\bimport\s*\(/.test(code)) return code;
+  let ast;
+  try {
+    ast = babel.parse(code, {
+      sourceType: esm ? 'module' : 'unambiguous',
+      allowReturnOutsideFunction: !esm,
+      plugins: ['decorators-legacy'],
+    });
+  } catch {
+    return code;
+  }
+  const original = code;
+  const variables: t.Expression[] = [];
+  const edits: { start: number; end: number; text: string }[] = [];
+  let hasDynamicImport = false;
+  const references: {
+    node: t.StringLiteral;
+    kind: 'import' | 'dynamic-import';
+    optional?: boolean;
+  }[] = [];
+  traverse(ast as t.File, {
+    ImportDeclaration({ node }) {
+      references.push({ node: node.source, kind: 'import' });
+    },
+    ExportNamedDeclaration({ node }) {
+      if (node.source) references.push({ node: node.source, kind: 'import' });
+    },
+    ExportAllDeclaration({ node }) {
+      references.push({ node: node.source, kind: 'import' });
+    },
+    CallExpression(call) {
+      const { node } = call;
+      const { callee } = node;
+      const metaResolve =
+        t.isMemberExpression(callee) &&
+        !callee.computed &&
+        t.isIdentifier(callee.property, { name: 'resolve' }) &&
+        t.isMetaProperty(callee.object) &&
+        callee.object.meta.name === 'import';
+      if (!t.isImport(callee) && !metaResolve) return;
+      if (!metaResolve) hasDynamicImport = true;
+      const arg = node.arguments[0];
+      if (t.isStringLiteral(arg))
+        references.push({
+          node: arg,
+          kind: metaResolve ? 'import' : 'dynamic-import',
+          optional: !!call.findParent((parent) => parent.isTryStatement()),
+        });
+      else if (t.isExpression(arg)) {
+        dynamic();
+        variables.push(arg);
+      }
+    },
+  });
+
+  for (const { node, kind, optional } of references.reverse()) {
+    if (isBuiltin(node.value) || node.start == null || node.end == null)
+      continue;
+    const target = await resolve(node.value, kind, Boolean(optional));
+    if (target && target !== node.value) {
+      edits.push({
+        start: node.start,
+        end: node.end,
+        text: JSON.stringify(target),
+      });
+    }
+  }
+  if (variables.length) {
+    const cases = (await targets())
+      .map(
+        ([name, file]) =>
+          `case ${JSON.stringify(name)}:return ${JSON.stringify(file)};`,
+      )
+      .join('');
+    if (cases) {
+      for (const { start, end } of variables) {
+        if (start == null || end == null) continue;
+        edits.push(
+          {
+            start,
+            end: start,
+            text: `((id)=>{switch(id){${cases}default:return id}})((`,
+          },
+          { start: end, end, text: '))' },
+        );
+      }
+    }
+  }
+  for (const { start, end, text } of edits.sort((a, b) => b.start - a.start)) {
+    code = code.slice(0, start) + text + code.slice(end);
+  }
+  if (!esm && hasDynamicImport) {
+    try {
+      return esbuild.transformSync(code, {
+        format: 'cjs',
+        target: 'node20',
+        supported: { 'dynamic-import': false },
+        keepNames: true,
+      }).code;
+    } catch (error) {
+      if (strict) throw error;
+      log.warn(
+        `Cannot transform dynamic imports in ${filename}: ${String(error)}`,
+      );
+      return original;
+    }
+  }
+  return code;
 }

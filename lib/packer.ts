@@ -11,6 +11,7 @@ import {
   isDotJSON,
 } from './common';
 
+import { isScript, stripInlineMaps } from './source-policy';
 import { log, wasReported } from './log';
 import { FileRecord, FileRecords, SymLinks } from './types';
 
@@ -60,6 +61,7 @@ interface PackerOptions {
   records: FileRecords;
   entrypoint: string;
   bytecode: boolean;
+  protectSources?: boolean;
   symLinks: SymLinks;
 }
 
@@ -69,6 +71,7 @@ export interface Stripe {
   store: number;
   file?: string;
   buffer?: Buffer;
+  disclosure?: FileRecord['disclosure'];
 }
 
 function jsAliasForTransformedMjs(snap: string, file: string) {
@@ -88,6 +91,7 @@ export default function packer({
   records,
   entrypoint,
   bytecode,
+  protectSources = bytecode,
 }: PackerOptions) {
   const stripes: Stripe[] = [];
 
@@ -153,19 +157,16 @@ export default function packer({
           }
 
           if (store === STORE_BLOB || store === STORE_CONTENT) {
-            if (record.body === undefined) {
-              stripes.push({ snap: snapPath, store, file });
-            } else if (Buffer.isBuffer(record.body)) {
-              stripes.push({ snap: snapPath, store, buffer: record.body });
-            } else if (typeof record.body === 'string') {
-              stripes.push({
-                snap: snapPath,
-                store,
-                buffer: Buffer.from(record.body),
-              });
-            } else {
-              assert(false, 'packer: bad STORE_BLOB/STORE_CONTENT');
+            const stripe: Stripe = { snap: snapPath, store };
+            if (store === STORE_CONTENT) stripe.disclosure = record.disclosure;
+            let body = record.body;
+            if (protectSources && (isScript(file) || /\.css$/i.test(file))) {
+              body = stripInlineMaps(body ?? readFileSync(file), file);
             }
+            if (body === undefined) stripe.file = file;
+            else
+              stripe.buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
+            stripes.push(stripe);
           } else if (store === STORE_LINKS) {
             if (Array.isArray(value)) {
               const dedupedValue = [...new Set(value)];
@@ -209,8 +210,8 @@ export default function packer({
   const prelude =
     `return (function (REQUIRE_COMMON, REQUIRE_SHARED, VIRTUAL_FILESYSTEM, DEFAULT_ENTRYPOINT, SYMLINKS, DICT, DOCOMPRESS) {
         ${bootstrapText}${
-          log.debugMode ? diagnosticText : ''
-        }\n})(function (exports) {\n${commonText}\n},\n` +
+      log.debugMode ? diagnosticText : ''
+    }\n})(function (exports) {\n${commonText}\n},\n` +
     `(function () { var module = { exports: {} };\n${sharedText}\nreturn module.exports; })(),\n` +
     `%VIRTUAL_FILESYSTEM%` +
     `\n,\n` +

@@ -6,7 +6,7 @@ import { parseArgs, type ParseArgsConfig } from 'util';
 import { system } from '@sunjingyun/pkg-fetch';
 
 import { log, wasReported } from './log';
-import { isPackageJson } from './common';
+import { isPackageJson, toNormalizedRealPath } from './common';
 import { CompressType } from './compress_type';
 import { NodeTarget, PkgExecOptions, PkgOptions } from './types';
 
@@ -137,6 +137,40 @@ const FLAG_SPECS: readonly FlagSpec[] = [
     kind: 'bool',
     default: false,
   },
+  {
+    cli: 'protect-sources',
+    cfg: 'protectSources',
+    resolved: 'protectSources',
+    kind: 'bool',
+  },
+  {
+    cli: 'source-allowlist',
+    cfg: 'sourceAllowlist',
+    resolved: 'sourceAllowlist',
+    kind: 'list',
+  },
+  {
+    cli: 'strict-bytecode',
+    cfg: 'strictBytecode',
+    resolved: 'strictBytecode',
+    kind: 'bool',
+    default: false,
+  },
+  {
+    cli: 'strict-esm',
+    cfg: 'strictEsm',
+    resolved: 'strictEsm',
+    kind: 'bool',
+    default: false,
+  },
+  {
+    cli: 'verify-resolution',
+    cfg: 'verifyResolution',
+    resolved: 'verifyResolution',
+    kind: 'bool',
+    default: false,
+  },
+  { cli: 'report', cfg: 'report', resolved: 'report', kind: 'string' },
   { cli: 'sea', cfg: 'sea', resolved: 'sea', kind: 'bool', default: false },
   {
     cli: 'compress',
@@ -406,7 +440,7 @@ function parseOptionsInput(options: PkgExecOptions): ParsedInput {
       if (typeof v === 'string') {
         flags[s.cli] = v;
       } else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) {
-        flags[s.cli] = joinList(v);
+        flags[s.cli] = joinList(v as string[]);
       } else {
         throw wasReported(
           `exec() option "${key}" must be a string or string[]`,
@@ -416,6 +450,8 @@ function parseOptionsInput(options: PkgExecOptions): ParsedInput {
   }
 
   const apiPkg: Partial<PkgOptions> = {};
+  if (options.includeModules !== undefined)
+    apiPkg.includeModules = options.includeModules;
   if (options.preBuild !== undefined) {
     validateShellOrFnHook('exec() option', 'preBuild', options.preBuild);
     apiPkg.preBuild = options.preBuild;
@@ -461,6 +497,7 @@ export function parseInput(
 
 /** Keys accepted under `pkg` that are not driven by `FLAG_SPECS`. */
 const NON_FLAG_PKG_KEYS = [
+  'includeModules',
   'scripts',
   'assets',
   'ignore',
@@ -489,6 +526,26 @@ const KNOWN_PKG_KEYS = new Set<string>([
 export function validatePkgConfig(cfg: unknown): void {
   if (!cfg || typeof cfg !== 'object') return;
   const rec = cfg as Record<string, unknown>;
+  const includes = rec.includeModules;
+  const valid = (value: unknown) =>
+    typeof value === 'string' && value.trim().length > 0;
+  if (
+    includes !== undefined &&
+    (!Array.isArray(includes) ||
+      !includes.every(
+        (item) =>
+          valid(item) ||
+          (item &&
+            valid(item.from) &&
+            Array.isArray(item.modules) &&
+            item.modules.length > 0 &&
+            item.modules.every(valid)),
+      ))
+  ) {
+    throw wasReported(
+      'pkg.includeModules expects module names or { from, modules } entries',
+    );
+  }
   for (const key of Object.keys(rec)) {
     if (!KNOWN_PKG_KEYS.has(key)) {
       log.warn(`Unknown key "${key}" in pkg config — ignoring.`);
@@ -537,6 +594,12 @@ export interface ResolvedFlags {
   nativeBuild: boolean;
   signature: boolean;
   fallbackToSource: boolean;
+  protectSources: boolean;
+  sourceAllowlist?: string[];
+  strictBytecode: boolean;
+  strictEsm: boolean;
+  verifyResolution: boolean;
+  report?: string;
   public: boolean;
   sea: boolean;
   publicPackages: string[] | undefined;
@@ -612,6 +675,32 @@ export function resolveFlags(raw: RawFlags, pkg: PkgOptions): ResolvedFlags {
         cli !== undefined ? cli : cfg !== undefined ? cfg : s.default;
     }
   }
+  if (
+    out.protectSources &&
+    (!out.bytecode ||
+      out.sea ||
+      out.public ||
+      out.publicPackages ||
+      out.fallbackToSource)
+  ) {
+    throw wasReported(
+      '--protect-sources conflicts with SEA, no-bytecode, public options and fallback-to-source',
+    );
+  }
+  out.protectSources ??= Boolean(out.bytecode && !out.sea);
+  if (out.protectSources && out.fallbackToSource) {
+    throw wasReported('--fallback-to-source requires --no-protect-sources');
+  }
+  if (!out.protectSources && (out.sourceAllowlist || out.strictBytecode)) {
+    throw wasReported(
+      'Source allowlists and strict bytecode require source protection',
+    );
+  }
+  if (out.sea && (out.report || out.verifyResolution || out.strictEsm)) {
+    throw wasReported(
+      'Reporting, resolution verification and strict ESM require traditional pkg mode',
+    );
+  }
   out.compress = resolveCompress(String(out.compress));
   return out as unknown as ResolvedFlags;
 }
@@ -659,6 +748,7 @@ async function resolveInput(entry: string): Promise<ResolvedInput> {
   if (!existsSync(input)) {
     throw wasReported('Input file does not exist', [input]);
   }
+  input = toNormalizedRealPath(input);
   if ((await stat(input)).isDirectory()) {
     input = path.join(input, 'package.json');
     if (!existsSync(input)) {
@@ -742,6 +832,10 @@ async function resolveConfigFile(
     if (!existsSync(config)) {
       throw wasReported('Config file does not exist', [config]);
     }
+    config = path.join(
+      toNormalizedRealPath(path.dirname(config)),
+      path.basename(config),
+    );
     configJson = await loadPkgrc(config);
     // Bare pkg config (no package-like keys) gets wrapped.
     if (
@@ -756,7 +850,9 @@ async function resolveConfigFile(
 
   if (!explicit && config && inputJson?.pkg) {
     log.warn(
-      `Both ${path.basename(config)} and "pkg" field in package.json were found. ` +
+      `Both ${path.basename(
+        config,
+      )} and "pkg" field in package.json were found. ` +
         `The ${path.basename(config)} file takes precedence.`,
     );
   }

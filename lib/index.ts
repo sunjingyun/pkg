@@ -1,4 +1,5 @@
 import assert from 'assert';
+import { BuildReport, verifyResolution } from './build-report';
 import { existsSync, readFileSync, copyFileSync } from 'fs';
 import { mkdir, rm, stat } from 'fs/promises';
 import { need, system } from '@sunjingyun/pkg-fetch';
@@ -181,7 +182,29 @@ export async function exec(
   const marker = buildMarker(configJson, config, inputJson, input);
 
   // public / no-dict flags (shared between SEA and traditional pipelines)
-  const params: WalkerParams = {};
+  const report =
+    flags.report || flags.verifyResolution || flags.strictBytecode
+      ? new BuildReport()
+      : undefined;
+  const params: WalkerParams = {
+    includeModules: pkg.includeModules,
+    protectSources: flags.protectSources,
+    sourceAllowlist: flags.sourceAllowlist ?? [],
+    report,
+    strictBytecode: flags.strictBytecode,
+    strictEsm: flags.strictEsm,
+    moduleSync: targets.every((target) => {
+      const [major, minor] = target.nodeRange.slice(4).split('.').map(Number);
+      return (
+        major > 22 ||
+        (major === 22 && (minor === undefined || minor >= 12)) ||
+        (major === 20 && (minor === undefined || minor >= 19))
+      );
+    }),
+    conditions: bakes
+      .filter((value) => value.startsWith('--conditions='))
+      .map((value) => value.slice('--conditions='.length)),
+  };
 
   if (flags.public) {
     params.publicToplevel = true;
@@ -242,7 +265,7 @@ export async function exec(
 
     target.fabricator = fabricatorForTarget(target) as Target;
 
-    if (bytecode) {
+    if (bytecode || flags.verifyResolution) {
       await needWithDryRun({
         ...target.fabricator,
         forceBuild,
@@ -258,7 +281,7 @@ export async function exec(
     target.binaryPath = await needViaCache(target);
     const f = target.fabricator;
 
-    if (f && bytecode) {
+    if (f && (bytecode || flags.verifyResolution)) {
       f.binaryPath = await needViaCache(f as NodeTarget);
 
       if (f.platform === 'macos') {
@@ -285,66 +308,119 @@ export async function exec(
     }
   }
 
-  // records
+  if (
+    flags.report &&
+    [input, inputFin, config, ...targets.map((t) => t.output)].some(
+      (file) => file && path.resolve(file) === path.resolve(flags.report!),
+    )
+  ) {
+    throw wasReported('Report path conflicts with build input or output');
+  }
+  try {
+    // records
 
-  let records;
-  let entrypoint = inputFin;
-  let symLinks: SymLinks;
-  const addition = isConfiguration(input) ? input : undefined;
+    let records;
+    let entrypoint = inputFin;
+    let symLinks: SymLinks;
+    const addition = isConfiguration(input) ? input : undefined;
 
-  const walkResult = await walk(marker, entrypoint, addition, params);
-  entrypoint = walkResult.entrypoint;
+    const walkResult = await walk(marker, entrypoint, addition, params);
+    entrypoint = walkResult.entrypoint;
 
-  records = walkResult.records;
-  symLinks = walkResult.symLinks;
-
-  const refineResult = refine(records, entrypoint, symLinks);
-  entrypoint = refineResult.entrypoint;
-  records = refineResult.records;
-  symLinks = refineResult.symLinks;
-
-  // Transform runs after refinement so hooks see the final paths and the
-  // final set of records, but before packer hands STORE_BLOB sources to
-  // the bytecode fabricator and before STORE_CONTENT bodies are compressed.
-  await runTransform(pkg, records);
-
-  const backpack = packer({ records, entrypoint, bytecode, symLinks });
-
-  log.debug('Targets:', JSON.stringify(targets, null, 2));
-
-  for (const target of targets) {
-    if (target.output && existsSync(target.output)) {
-      if ((await stat(target.output)).isFile()) {
-        await rm(target.output, { recursive: true, force: true });
-      } else {
-        throw wasReported('Refusing to overwrite non-file output', [
-          target.output,
-        ]);
+    if (flags.verifyResolution && report) {
+      for (const binary of new Set(
+        targets.map((target) => target.fabricator!.binaryPath),
+      )) {
+        const result = verifyResolution(
+          binary,
+          report.edges,
+          params.conditions,
+        );
+        report.verification.push(result);
+        log.info(
+          `Node ${result.version}: checked ${result.checked} references, ${result.unresolved} unresolved by Node, ${result.differences.length} differences`,
+        );
+        for (const diff of result.differences) log.warn(JSON.stringify(diff));
       }
-    } else if (target.output) {
-      await mkdir(path.dirname(target.output), { recursive: true });
     }
+    records = walkResult.records;
+    symLinks = walkResult.symLinks;
 
-    await producer({
-      backpack,
-      bakes,
-      slash: target.platform === 'win' ? '\\' : '/',
-      target: target as Target,
+    const refineResult = refine(records, entrypoint, symLinks);
+    entrypoint = refineResult.entrypoint;
+    records = refineResult.records;
+    symLinks = refineResult.symLinks;
+
+    // Transform runs after refinement so hooks see the final paths and the
+    // final set of records, but before packer hands STORE_BLOB sources to
+    // the bytecode fabricator and before STORE_CONTENT bodies are compressed.
+    await runTransform(pkg, records);
+
+    report?.collect(records, flags.strictBytecode);
+    const backpack = packer({
+      records,
+      entrypoint,
+      bytecode,
       symLinks,
-      doCompress: flags.compress,
-      nativeBuild,
-      fallbackToSource: flags.fallbackToSource,
+      protectSources: flags.protectSources,
     });
 
-    if (target.platform !== 'win' && target.output) {
-      await signMacOSIfNeeded(target.output, target, flags.signature);
-      await plusx(target.output);
-    }
+    log.debug('Targets:', JSON.stringify(targets, null, 2));
 
-    if (target.output) {
-      await runPostBuild(pkg, target.output);
+    for (const target of targets) {
+      if (target.output && existsSync(target.output)) {
+        if ((await stat(target.output)).isFile()) {
+          await rm(target.output, { recursive: true, force: true });
+        } else {
+          throw wasReported('Refusing to overwrite non-file output', [
+            target.output,
+          ]);
+        }
+      } else if (target.output) {
+        await mkdir(path.dirname(target.output), { recursive: true });
+      }
+
+      try {
+        await producer({
+          backpack,
+          bakes,
+          slash: target.platform === 'win' ? '\\' : '/',
+          target: target as Target,
+          symLinks,
+          doCompress: flags.compress,
+          nativeBuild,
+          fallbackToSource: flags.fallbackToSource,
+          protectSources: flags.protectSources,
+          strictBytecode: flags.strictBytecode,
+          report,
+        });
+      } catch (error) {
+        if ((flags.protectSources || flags.strictBytecode) && target.output)
+          await rm(target.output, { force: true });
+        throw error;
+      }
+
+      if (target.platform !== 'win' && target.output) {
+        await signMacOSIfNeeded(target.output, target, flags.signature);
+        await plusx(target.output);
+      }
+
+      if (target.output) {
+        await runPostBuild(pkg, target.output);
+      }
+    }
+  } catch (error) {
+    if (report) report.error = (error as Error).message;
+    throw error;
+  } finally {
+    shutdown();
+    if (flags.report && report) {
+      try {
+        await report.save(flags.report);
+      } catch (error) {
+        if (!report.error) throw error;
+        log.warn(`Failed to save report: ${(error as Error).message}`);
+      }
     }
   }
-
-  shutdown();
 }

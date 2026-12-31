@@ -1,5 +1,5 @@
 import assert from 'assert';
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import path from 'path';
 
 import {
@@ -71,6 +71,19 @@ export interface Stripe {
   buffer?: Buffer;
 }
 
+function jsAliasForTransformedMjs(snap: string, file: string) {
+  if (!snap.endsWith('.mjs')) {
+    return undefined;
+  }
+
+  const jsFile = file.endsWith('.mjs') ? `${file.slice(0, -4)}.js` : file;
+  if (existsSync(jsFile)) {
+    return undefined;
+  }
+
+  return `${snap.slice(0, -4)}.js`;
+}
+
 export default function packer({
   records,
   entrypoint,
@@ -78,9 +91,12 @@ export default function packer({
 }: PackerOptions) {
   const stripes: Stripe[] = [];
 
-  // If the entrypoint was a .mjs file that got transformed, update its extension
-  if (records[entrypoint]?.wasTransformed && entrypoint.endsWith('.mjs')) {
-    entrypoint = `${entrypoint.slice(0, -4)}.js`;
+  const entryRecord = records[entrypoint];
+  const entryAlias = entryRecord?.wasTransformed
+    ? jsAliasForTransformedMjs(entrypoint, entryRecord.file)
+    : undefined;
+  if (entryAlias) {
+    entrypoint = entryAlias;
   }
 
   for (let snap in records) {
@@ -96,10 +112,10 @@ export default function packer({
       // CJS loader does not treat the body as ESM. Keep the original .mjs
       // snapshot path too — package.json "exports" (e.g. module-sync) still
       // point at *.mjs, and dropping that path causes MODULE_NOT_FOUND.
-      const snapPaths =
-        record.wasTransformed && snap.endsWith('.mjs')
-          ? [snap, `${snap.slice(0, -4)}.js`]
-          : [snap];
+      const mjsAlias = record.wasTransformed
+        ? jsAliasForTransformedMjs(snap, record.file)
+        : undefined;
+      const snapPaths = mjsAlias ? [snap, mjsAlias] : [snap];
 
       assert(record[STORE_STAT], 'packer: no STORE_STAT');
       assert(

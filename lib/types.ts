@@ -215,7 +215,6 @@ export interface Target extends NodeTarget {
 }
 
 export interface Marker {
-  hasDictionary?: boolean;
   activated?: boolean;
   toplevel?: boolean;
   public?: boolean;
@@ -230,6 +229,7 @@ export interface WalkerParams {
   publicPackages?: string[];
   noDictionary?: string[];
   seaMode?: boolean;
+  bytecode?: boolean;
 }
 
 export interface SeaEnhancedOptions {

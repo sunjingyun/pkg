@@ -92,83 +92,6 @@ function isBuiltin(moduleName: string) {
   return builtinModules.includes(moduleNameWithoutPrefix);
 }
 
-function isPublic(config: PackageJson) {
-  if (config.private) {
-    return false;
-  }
-
-  const { licenses } = config;
-  let { license } = config;
-
-  if (licenses) {
-    license = licenses;
-  }
-
-  if (license && !Array.isArray(license)) {
-    license = typeof license === 'string' ? license : license.type;
-  }
-
-  if (Array.isArray(license)) {
-    license = license.map((c) => String(c.type || c)).join(',');
-  }
-
-  if (!license) {
-    return false;
-  }
-
-  if (/^\(/.test(license)) {
-    license = license.slice(1);
-  }
-
-  if (/\)$/.test(license)) {
-    license = license.slice(0, -1);
-  }
-
-  license = license.toLowerCase();
-  const allLicenses = Array.prototype.concat(
-    license.split(' or '),
-    license.split(' and '),
-    license.split('/'),
-    license.split(','),
-  );
-  let result = false;
-  const foss = [
-    'isc',
-    'mit',
-    'apache-2.0',
-    'apache 2.0',
-    'public domain',
-    'bsd',
-    'bsd-2-clause',
-    'bsd-3-clause',
-    'wtfpl',
-    'cc-by-3.0',
-    'x11',
-    'artistic-2.0',
-    'gplv3',
-    'mpl',
-    'mplv2.0',
-    'unlicense',
-    'apache license 2.0',
-    'zlib',
-    'mpl-2.0',
-    'nasa-1.3',
-    'apache license, version 2.0',
-    'lgpl-2.1+',
-    'cc0-1.0',
-  ];
-
-  for (const c of allLicenses) {
-    result = foss.indexOf(c) >= 0;
-
-    if (result) {
-      break;
-    }
-  }
-
-  return result;
-}
-
 function upon(p: string, base: string) {
   if (typeof p !== 'string') {
     throw wasReported('Config items must be strings. See examples');
@@ -389,6 +312,8 @@ class Walker {
 
   private dictionary: ConfigDictionary;
 
+  private assetFiles: Set<string>;
+
   constructor() {
     this.tasks = [];
     this.records = {};
@@ -396,6 +321,34 @@ class Walker {
     this.patches = {};
     this.params = {};
     this.symLinks = {};
+    this.assetFiles = new Set();
+  }
+
+  private bytecodeEnabled() {
+    return this.params.bytecode !== false && !this.params.seaMode;
+  }
+
+  private isAssetFile(file: string) {
+    return (
+      this.assetFiles.has(file) ||
+      this.assetFiles.has(toNormalizedRealPath(file))
+    );
+  }
+
+  private rememberAsset(file: string) {
+    this.assetFiles.add(file);
+    this.assetFiles.add(toNormalizedRealPath(file));
+  }
+
+  private resolveFileStore(file: string) {
+    if (
+      this.bytecodeEnabled() &&
+      (isDotJS(file) || file.endsWith('.mjs')) &&
+      !this.isAssetFile(file)
+    ) {
+      return STORE_BLOB;
+    }
+    return STORE_CONTENT;
   }
 
   appendRecord({ file, store }: Task) {
@@ -583,8 +536,10 @@ class Walker {
           const stat = await fs.stat(asset);
 
           if (stat.isFile()) {
+            const assetFile = normalizePath(asset);
+            this.rememberAsset(assetFile);
             await this.appendBlobOrContent({
-              file: normalizePath(asset),
+              file: assetFile,
               marker,
               store: STORE_CONTENT,
               reason: configPath,
@@ -603,24 +558,12 @@ class Walker {
           const stat = await fs.stat(file);
 
           if (stat.isFile()) {
-            // 1) remove sources of top-level(!) package 'files' i.e. ship as BLOB
-            // 2) non-source (non-js) files of top-level package are shipped as CONTENT
-            // 3) parsing some js 'files' of non-top-level packages fails, hence all CONTENT
-            if (marker.toplevel) {
-              await this.appendBlobOrContent({
-                file,
-                marker,
-                store: isDotJS(file) ? STORE_BLOB : STORE_CONTENT,
-                reason: configPath,
-              });
-            } else {
-              await this.appendBlobOrContent({
-                file,
-                marker,
-                store: STORE_CONTENT,
-                reason: configPath,
-              });
-            }
+            await this.appendBlobOrContent({
+              file,
+              marker,
+              store: this.resolveFileStore(file),
+              reason: configPath,
+            });
           }
         }
       }
@@ -657,7 +600,6 @@ class Walker {
         }
 
         Object.assign(config, d);
-        marker.hasDictionary = true;
       }
     }
 
@@ -728,9 +670,9 @@ class Walker {
     }
 
     await this.appendFilesFromConfig(marker);
-    marker.public = isPublic(config);
+    marker.public = false;
 
-    if (!marker.public && marker.toplevel) {
+    if (marker.toplevel) {
       marker.public = this.params.publicToplevel;
     }
 
@@ -819,7 +761,7 @@ class Walker {
       await this.appendBlobOrContent({
         file,
         marker,
-        store: STORE_CONTENT,
+        store: this.resolveFileStore(file),
         reason: record.file,
       });
     }
@@ -1012,7 +954,7 @@ class Walker {
         return; // discard
       }
 
-      if (marker.public || marker.hasDictionary) {
+      if (marker.public || this.params.bytecode === false) {
         await this.appendBlobOrContent({
           file: record.file,
           marker,
@@ -1162,7 +1104,7 @@ class Walker {
         // Skip in SEA mode — ESM-to-CJS transform is not applied there.
         if (!this.params.seaMode && record.wasTransformed && record.body) {
           record.body = Buffer.from(
-            rewriteMjsRequirePaths(record.body.toString('utf8')),
+            rewriteMjsRequirePaths(record.body.toString('utf8'), record.file),
             'utf8',
           );
         }

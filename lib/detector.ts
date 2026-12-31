@@ -874,6 +874,7 @@ export function detect(
   visitor: VisitorFunction,
   file?: string,
   isEsm = false,
+  strict = false,
 ) {
   let json;
 
@@ -881,6 +882,7 @@ export function detect(
     json = parse(body, isEsm);
   } catch (error) {
     const fileInfo = file ? ` in ${file}` : '';
+    if (strict) throw error;
     log.warn(`Babel parse has failed: ${(error as Error).message}${fileInfo}`);
   }
 

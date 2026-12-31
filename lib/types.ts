@@ -4,6 +4,15 @@ import { CompressType } from './compress_type';
 export interface FileRecord {
   file: string;
   body?: Buffer | string;
+  reason?: string;
+  disclosure?:
+    | 'asset'
+    | 'allowlist'
+    | 'dictionary'
+    | 'public'
+    | 'no-bytecode'
+    | 'legacy'
+    | 'fallback';
   wasTransformed?: boolean; // Track if .mjs was transformed to CJS
   // This could be improved a bit. making this stricter opens up a lot of
   // changes that need to be made throughout the code though
@@ -104,6 +113,13 @@ export interface PkgBaseOptions {
   nativeBuild?: boolean;
   /** If bytecode compilation fails for a file, ship it as plain source. */
   fallbackToSource?: boolean;
+  protectSources?: boolean;
+  sourceAllowlist?: string[];
+  strictBytecode?: boolean;
+  strictEsm?: boolean;
+  verifyResolution?: boolean;
+  report?: string;
+  includeModules?: (string | { from: string; modules: string[] })[];
   /** Treat the top-level project as public (faster, discloses sources). */
   public?: boolean;
   /** Sign macOS binaries when applicable. Default `true`. */
@@ -159,6 +175,7 @@ export interface PackageJson {
   licenses?: License;
   license?: License;
   main?: string;
+  module?: string;
   dependencies?: Record<string, string>;
   files?: string[];
   pkg?: PkgOptions;
@@ -225,6 +242,14 @@ export interface Marker {
 }
 
 export interface WalkerParams {
+  report?: import('./build-report').BuildReport;
+  moduleSync?: boolean;
+  conditions?: string[];
+  protectSources?: boolean;
+  sourceAllowlist?: string[];
+  strictBytecode?: boolean;
+  strictEsm?: boolean;
+  includeModules?: PkgOptions['includeModules'];
   publicToplevel?: boolean;
   publicPackages?: string[];
   noDictionary?: string[];

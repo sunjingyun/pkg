@@ -6,9 +6,11 @@ import fs from 'fs';
 import intoStream from 'into-stream';
 import path from 'path';
 import streamMeter from 'stream-meter';
-import { Readable } from 'stream';
+import { pipeline, Readable } from 'stream';
+import type { BuildReport } from './build-report';
 
 import { STORE_BLOB, STORE_CONTENT, isDotNODE, snapshotify } from './common';
+import { isScript, isDevelopmentFile } from './source-policy';
 import { log, wasReported } from './log';
 import { fabricateTwice } from './fabricator';
 import { platform, SymLinks, Target } from './types';
@@ -305,6 +307,9 @@ interface ProducerOptions {
   doCompress: CompressType;
   nativeBuild: boolean;
   fallbackToSource?: boolean;
+  protectSources?: boolean;
+  strictBytecode?: boolean;
+  report?: BuildReport;
 }
 
 /**
@@ -370,6 +375,9 @@ export default function producer({
   doCompress,
   nativeBuild,
   fallbackToSource,
+  protectSources,
+  strictBytecode,
+  report,
 }: ProducerOptions) {
   return new Promise<void>((resolve, reject) => {
     if (!Buffer.alloc) {
@@ -411,10 +419,10 @@ export default function producer({
       doCompress === CompressType.GZip
         ? createGzip
         : doCompress === CompressType.Brotli
-          ? createBrotliCompress
-          : doCompress === CompressType.Zstd
-            ? getZstdCompressStream()
-            : null;
+        ? createBrotliCompress
+        : doCompress === CompressType.Zstd
+        ? getZstdCompressStream()
+        : null;
 
     function pipeToNewMeter(s: Readable) {
       meter = streamMeter();
@@ -443,7 +451,7 @@ export default function producer({
     let preludePosition: number;
     let preludeSize: number;
 
-    new Multistream((cb) => {
+    const source = new Multistream((cb) => {
       if (count === 0) {
         return cb(null, next(intoStream(binaryBuffer)));
       }
@@ -458,8 +466,39 @@ export default function producer({
           const { store } = prevStripe;
           let { snap } = prevStripe;
           snap = snapshotify(snap, slash);
+          if (
+            store === STORE_CONTENT &&
+            (isScript(snap) || isDevelopmentFile(snap))
+          ) {
+            const disclosure = prevStripe.disclosure ?? 'unexpected';
+            report?.sourceAudit.push({
+              target: target.output,
+              snap,
+              disclosure,
+            });
+            if (
+              protectSources &&
+              (isDevelopmentFile(snap) ||
+                !['asset', 'allowlist', 'dictionary', 'public'].includes(
+                  disclosure,
+                ))
+            ) {
+              return cb(
+                new Error(`Unexpected source in output: ${snap}`),
+                null,
+              );
+            }
+          }
           const vfsKey = makeKey(doCompress, snap, slash);
           vfs[vfsKey][store] = [track, meter.bytes];
+          if (store === STORE_BLOB || store === STORE_CONTENT) {
+            report?.outputs.push({
+              target: target.output,
+              snap,
+              store: store === STORE_BLOB ? 'bytecode' : 'content',
+              bytes: meter.bytes,
+            });
+          }
           track += meter.bytes;
         }
 
@@ -481,14 +520,34 @@ export default function producer({
                 snap,
                 sourceBuffer,
                 (error, buffer) => {
-                  if (error) {
+                  if (error || !buffer?.length) {
+                    error ??= new Error('Empty V8 bytecode');
                     const file = stripe.file ?? snap;
 
+                    report?.failures.push({
+                      target: target.output,
+                      snap,
+                      reason: error.message,
+                      action: strictBytecode
+                        ? 'abort'
+                        : fallbackToSource
+                        ? 'source'
+                        : 'skip',
+                    });
+                    if (strictBytecode) {
+                      return cb(
+                        new Error(
+                          `Bytecode generation failed for ${file}: ${error.message}`,
+                        ),
+                        null,
+                      );
+                    }
                     if (fallbackToSource) {
                       log.warn(
                         `Failed to generate V8 bytecode for ${file}. Shipping source instead. Cause: ${error.message}`,
                       );
                       stripe.store = STORE_CONTENT;
+                      stripe.disclosure = 'fallback';
                       stripe.buffer = sourceBuffer;
                       return cb(
                         null,
@@ -498,7 +557,7 @@ export default function producer({
 
                     log.warn(
                       `Failed to generate V8 bytecode for ${file}. Cause: ${error.message}. ` +
-                        `Use --fallback-to-source to include the file as plain source instead.`,
+                        `Use --strict-bytecode to stop on failures, or --no-protect-sources --fallback-to-source to ship source.`,
                     );
                     stripe.skip = true;
                     return cb(null, intoStream(Buffer.alloc(0)));
@@ -595,37 +654,31 @@ export default function producer({
       } else {
         return cb(null, null);
       }
-    })
-      .on('error', (error) => {
-        reject(error);
-      })
-      .pipe(fs.createWriteStream(target.output))
-      .on('error', (error) => {
-        reject(error);
-      })
-      .on('close', () => {
-        preludeSize = meter.bytes;
-        fs.open(target.output, 'r+', (error, fd) => {
-          if (error) return reject(error);
-          injectPlaceholders(
-            fd,
-            placeholders,
-            {
-              BAKERY: makeBakeryValueFromBakes(bakes),
-              PAYLOAD_POSITION: payloadPosition,
-              PAYLOAD_SIZE: payloadSize,
-              PRELUDE_POSITION: preludePosition,
-              PRELUDE_SIZE: preludeSize,
-            },
-            (error2) => {
-              if (error2) return reject(error2);
-              fs.close(fd, (error3) => {
-                if (error3) return reject(error3);
-                resolve();
-              });
-            },
-          );
-        });
+    });
+    pipeline(source, fs.createWriteStream(target.output), (failure) => {
+      if (failure) return reject(failure);
+      preludeSize = meter.bytes;
+      fs.open(target.output, 'r+', (error, fd) => {
+        if (error) return reject(error);
+        injectPlaceholders(
+          fd,
+          placeholders,
+          {
+            BAKERY: makeBakeryValueFromBakes(bakes),
+            PAYLOAD_POSITION: payloadPosition,
+            PAYLOAD_SIZE: payloadSize,
+            PRELUDE_POSITION: preludePosition,
+            PRELUDE_SIZE: preludeSize,
+          },
+          (error2) => {
+            if (error2) return reject(error2);
+            fs.close(fd, (error3) => {
+              if (error3) return reject(error3);
+              resolve();
+            });
+          },
+        );
       });
+    });
   });
 }

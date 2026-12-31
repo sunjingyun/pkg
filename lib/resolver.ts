@@ -1,232 +1,138 @@
 import { sync as resolveSync } from 'resolve';
-import { exports as resolveExports, imports as resolveImports } from 'resolve.exports';
+import {
+  exports as resolveExports,
+  imports as resolveImports,
+} from 'resolve.exports';
+import { isBuiltin } from 'module';
 import fs from 'fs';
 import path from 'path';
-import { isESMFile } from './common';
-import { log } from './log';
+import { isESMFile, toNormalizedRealPath } from './common';
 
-import type { PackageJson } from './types';
-
-/**
- * Enhanced module resolver that supports both CommonJS and ESM resolution
- * Handles package.json "exports" field and ESM-specific resolution rules
- */
+export type ReferenceKind = 'require' | 'import' | 'dynamic-import';
 
 interface ResolveOptions {
   basedir: string;
   extensions?: string[];
   conditions?: string[];
+  kind?: ReferenceKind;
+  moduleSync?: boolean;
 }
 
-interface ResolveResult {
+function scope(basedir: string) {
+  let dir = path.resolve(basedir);
+  while (path.basename(dir) !== 'node_modules') {
+    const file = path.join(dir, 'package.json');
+    if (fs.existsSync(file)) return file;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+}
+
+function readPackage(file: string) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function conditions(options: ResolveOptions) {
+  return {
+    require: !options.kind || options.kind === 'require',
+    conditions: [
+      'node-addons',
+      ...(options.moduleSync === false ? [] : ['module-sync']),
+      ...(options.conditions ?? []),
+    ],
+  };
+}
+
+function packageTarget(file: string, target: string) {
+  if (
+    !target.startsWith('./') ||
+    target.includes('\\') ||
+    target.split('/').some((part) => part === '..' || part === 'node_modules')
+  ) {
+    throw new Error(`Invalid target ${target} in ${file}`);
+  }
+  const resolved = toNormalizedRealPath(
+    path.resolve(path.dirname(file), target),
+  );
+  if (!fs.statSync(resolved).isFile())
+    throw new Error(`Invalid module ${resolved}`);
+  return { resolved, packageJson: file, isESM: isESMFile(resolved) };
+}
+
+interface Resolution {
   resolved: string;
+  packageJson?: string;
   isESM: boolean;
 }
 
-/**
- * Resolve using package.json "exports" field (ESM-style)
- * @param packageName - Package name (e.g., 'nanoid')
- * @param subpath - Subpath within package (e.g., './url-alphabet')
- * @param packageRoot - Absolute path to package root
- * @returns Resolved path or null if not found
- */
-function resolveWithExports(
-  packageName: string,
-  subpath: string,
-  packageRoot: string,
-): string | null {
-  try {
-    const packageJsonPath = path.join(packageRoot, 'package.json');
-    if (!fs.existsSync(packageJsonPath)) {
-      return null;
-    }
-
-    const pkg: PackageJson = JSON.parse(
-      fs.readFileSync(packageJsonPath, 'utf8'),
-    );
-
-    // Check if package has exports field
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const pkgAny = pkg as any;
-    if (!pkgAny.exports) {
-      return null;
-    }
-
-    // Use resolve.exports to handle the exports field
-    // For pkg's context, we're bundling CJS code, so try 'require' condition first
-    // Then fallback to 'import' for ESM-only packages
-    let resolved = resolveExports(pkgAny, subpath, {
-      require: true, // Try require first
-    });
-
-    // Fallback to import condition for ESM-only packages
-    if (!resolved) {
-      resolved = resolveExports(pkgAny, subpath, {
-        require: false, // This enables import condition
-      });
-    }
-
-    if (resolved) {
-      // resolved can be a string or array
-      const resolvedPath = Array.isArray(resolved) ? resolved[0] : resolved;
-      const fullPath = path.join(packageRoot, resolvedPath);
-
-      if (fs.existsSync(fullPath)) {
-        return fullPath;
-      }
-    }
-
-    return null;
-  } catch (_error) {
-    log.debug(`Failed to resolve with exports field: ${packageName}${subpath}`);
-    return null;
-  }
-}
-
-/**
- * Try to resolve a module specifier as an ESM package
- * @param specifier - Module specifier (e.g., 'nanoid', 'nanoid/url-alphabet')
- * @param basedir - Base directory for resolution
- * @returns Resolved path or null
- */
-function tryResolveESM(specifier: string, basedir: string): string | null {
-  try {
-    // Parse package name and subpath
-    let packageName: string;
-    let subpath: string;
-
-    if (specifier.startsWith('@')) {
-      // Scoped package: @org/pkg or @org/pkg/subpath
-      const parts = specifier.split('/');
-      packageName = `${parts[0]}/${parts[1]}`;
-      subpath = parts.length > 2 ? `./${parts.slice(2).join('/')}` : '.';
-    } else {
-      // Regular package: pkg or pkg/subpath
-      const slashIndex = specifier.indexOf('/');
-      if (slashIndex === -1) {
-        packageName = specifier;
-        subpath = '.';
-      } else {
-        packageName = specifier.substring(0, slashIndex);
-        subpath = `./${specifier.substring(slashIndex + 1)}`;
-      }
-    }
-
-    // Use resolveSync to find the package root (works with pnpm and other layouts)
-    // Try to resolve the package.json to get the package root
-    try {
-      const pkgJsonPath = resolveSync(path.join(packageName, 'package.json'), {
-        basedir,
-        preserveSymlinks: false,
-      });
-
-      const packageRoot = path.dirname(pkgJsonPath);
-
-      // Try to resolve with exports field
-      const resolved = resolveWithExports(packageName, subpath, packageRoot);
-      if (resolved) {
-        return resolved;
-      }
-    } catch {
-      // If package.json resolution fails, fall through to return null
-    }
-
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Resolve a package.json "imports" specifier (`#ansi-styles`, etc.)
- * by walking up from basedir to find the nearest package.json that defines it.
- */
-export function resolvePackageImport(
+export function resolveMappedModule(
   specifier: string,
-  basedir: string,
-): string | null {
-  if (!specifier.startsWith('#')) {
-    return null;
-  }
+  options: ResolveOptions,
+): Resolution | undefined {
+  const { basedir } = options;
+  const local = specifier.startsWith('.') || path.isAbsolute(specifier);
+  if (!local && !isBuiltin(specifier)) {
+    const own = scope(basedir);
+    const pkg = own && readPackage(own);
+    if (specifier.startsWith('#')) {
+      const target =
+        own && resolveImports(pkg, specifier, conditions(options))?.[0];
+      if (!target || !own || target.startsWith('#')) {
+        throw new Error(`Cannot resolve ${specifier} from ${basedir}`);
+      }
+      if (target.startsWith('.')) return packageTarget(own, target);
+      if (path.isAbsolute(target))
+        throw new Error(`Invalid import target ${target}`);
+      const result = resolveModule(target, {
+        ...options,
+        basedir: path.dirname(own),
+      });
+      if (!result.packageJson && !isBuiltin(result.resolved)) {
+        result.packageJson = scope(path.dirname(result.resolved));
+      }
+      return result;
+    }
 
-  let dir = path.resolve(basedir);
-
-  while (true) {
-    const packageJsonPath = path.join(dir, 'package.json');
-
-    if (fs.existsSync(packageJsonPath)) {
+    const parts = specifier.split('/');
+    const name = parts.slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
+    let file = own && pkg.name === name && pkg.exports ? own : undefined;
+    if (!file) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as {
-          imports?: unknown;
-        };
-
-        if (pkg.imports) {
-          const resolved =
-            resolveImports(pkg as Record<string, unknown>, specifier, {
-              require: true,
-            }) ||
-            resolveImports(pkg as Record<string, unknown>, specifier, {
-              require: false,
-            });
-
-          if (resolved) {
-            const resolvedPath = Array.isArray(resolved) ? resolved[0] : resolved;
-            const fullPath = path.resolve(dir, resolvedPath);
-
-            if (fs.existsSync(fullPath)) {
-              return fullPath;
-            }
-          }
-        }
+        file = resolveSync(name + '/package.json', {
+          basedir,
+        });
       } catch {
-        log.debug(
-          `Failed to resolve package import ${specifier} from ${packageJsonPath}`,
-        );
+        file = undefined;
       }
     }
-
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      break;
+    if (file) {
+      const manifest = readPackage(file);
+      if (manifest.exports != null) {
+        const target = resolveExports(
+          { ...manifest, name },
+          specifier,
+          conditions(options),
+        )?.[0];
+        if (target) return packageTarget(file, target);
+        throw new Error(`No export for ${specifier} in ${file}`);
+      }
     }
-    dir = parent;
   }
-
-  return null;
 }
 
-/**
- * Resolve a module specifier with ESM support
- * Falls back to standard CommonJS resolution if ESM resolution fails
- *
- * @param specifier - Module specifier to resolve
- * @param options - Resolution options
- * @returns Resolved file path and ESM flag
- */
 export function resolveModule(
   specifier: string,
   options: ResolveOptions,
-): ResolveResult {
+): Resolution {
+  if (isBuiltin(specifier)) return { resolved: specifier, isESM: false };
+  const mapped = resolveMappedModule(specifier, options);
+  if (mapped) return mapped;
   const { basedir, extensions = ['.js', '.json', '.node'] } = options;
-
-  // First, try ESM-style resolution with exports field
-  const esmResolved = tryResolveESM(specifier, basedir);
-  if (esmResolved) {
-    // Use isESMFile which walks up to find the correct package.json
-    return {
-      resolved: esmResolved,
-      isESM: isESMFile(esmResolved),
-    };
-  }
-
-  // Fallback to standard CommonJS resolution
   const resolved = resolveSync(specifier, {
     basedir,
     extensions,
+    preserveSymlinks: false,
   });
-
-  return {
-    resolved,
-    isESM: false, // CJS resolution
-  };
+  return { resolved, isESM: isESMFile(resolved), packageJson: undefined };
 }

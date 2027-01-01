@@ -450,6 +450,8 @@ function parseOptionsInput(options: PkgExecOptions): ParsedInput {
   }
 
   const apiPkg: Partial<PkgOptions> = {};
+  if (options.moduleAssets !== undefined)
+    apiPkg.moduleAssets = options.moduleAssets;
   if (options.includeModules !== undefined)
     apiPkg.includeModules = options.includeModules;
   if (options.preBuild !== undefined) {
@@ -497,6 +499,7 @@ export function parseInput(
 
 /** Keys accepted under `pkg` that are not driven by `FLAG_SPECS`. */
 const NON_FLAG_PKG_KEYS = [
+  'moduleAssets',
   'includeModules',
   'scripts',
   'assets',
@@ -526,6 +529,21 @@ const KNOWN_PKG_KEYS = new Set<string>([
 export function validatePkgConfig(cfg: unknown): void {
   if (!cfg || typeof cfg !== 'object') return;
   const rec = cfg as Record<string, unknown>;
+  const assets = rec.moduleAssets;
+  if (
+    assets !== undefined &&
+    (!assets || typeof assets !== 'object' || Array.isArray(assets) ||
+      Object.entries(assets).some(([name, patterns]) =>
+        !/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) ||
+        name.split('/').some((part) => part === '.' || part === '..') ||
+        !Array.isArray(patterns) || !patterns.length ||
+        patterns.some((pattern) => typeof pattern !== 'string' ||
+          !pattern.trim() || /^[!\/]/.test(pattern) ||
+          pattern.includes('\\') || path.win32.isAbsolute(pattern) ||
+          pattern.split('/').includes('..'))))
+  ) {
+    throw wasReported('pkg.moduleAssets expects package names mapped to relative file globs');
+  }
   const includes = rec.includeModules;
   const valid = (value: unknown) =>
     typeof value === 'string' && value.trim().length > 0;

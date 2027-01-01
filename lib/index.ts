@@ -1,7 +1,8 @@
 import assert from 'assert';
 import { BuildReport, verifyResolution } from './build-report';
 import { existsSync, readFileSync, copyFileSync } from 'fs';
-import { mkdir, rm, stat } from 'fs/promises';
+import { randomUUID } from 'crypto';
+import { mkdir, rename, rm, stat } from 'fs/promises';
 import { need, system } from '@sunjingyun/pkg-fetch';
 import path from 'path';
 
@@ -187,6 +188,7 @@ export async function exec(
       ? new BuildReport()
       : undefined;
   const params: WalkerParams = {
+    moduleAssets: pkg.moduleAssets,
     includeModules: pkg.includeModules,
     protectSources: flags.protectSources,
     sourceAllowlist: flags.sourceAllowlist ?? [],
@@ -288,16 +290,19 @@ export async function exec(
         // ad-hoc sign the base binary temporarily to generate bytecode
         // due to the new mandatory signing requirement
         const signedBinaryPath = `${f.binaryPath}-signed`;
-        await rm(signedBinaryPath, { recursive: true, force: true });
-        copyFileSync(f.binaryPath, signedBinaryPath);
+        const temporary = signedBinaryPath + '-' + randomUUID();
         try {
-          signMachOExecutable(signedBinaryPath);
+          copyFileSync(f.binaryPath, temporary);
+          signMachOExecutable(temporary);
+          await rename(temporary, signedBinaryPath);
         } catch {
           throw wasReported('Cannot generate bytecode', [
             'pkg fails to run "codesign" utility. Due to the mandatory signing',
             'requirement of macOS, executables must be signed. Please ensure the',
             'utility is installed and properly configured.',
           ]);
+        } finally {
+          await rm(temporary, { force: true });
         }
         f.binaryPath = signedBinaryPath;
       }

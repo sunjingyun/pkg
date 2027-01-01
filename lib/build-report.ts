@@ -91,6 +91,7 @@ export function verifyResolution(
 }
 
 export class BuildReport {
+  packages: { name: string; version?: string; root: string; assets: string[] }[] = [];
   edges: Edge[] = [];
   transformations: string[] = [];
   ignored: string[] = [];

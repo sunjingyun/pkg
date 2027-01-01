@@ -119,6 +119,7 @@ export interface PkgBaseOptions {
   strictEsm?: boolean;
   verifyResolution?: boolean;
   report?: string;
+  moduleAssets?: Record<string, string[]>;
   includeModules?: (string | { from: string; modules: string[] })[];
   /** Treat the top-level project as public (faster, discloses sources). */
   public?: boolean;
@@ -170,6 +171,7 @@ export interface PkgOptions extends PkgBaseOptions {
 }
 
 export interface PackageJson {
+  version?: string;
   name?: string;
   private?: boolean;
   licenses?: License;
@@ -249,6 +251,7 @@ export interface WalkerParams {
   sourceAllowlist?: string[];
   strictBytecode?: boolean;
   strictEsm?: boolean;
+  moduleAssets?: PkgOptions['moduleAssets'];
   includeModules?: PkgOptions['includeModules'];
   publicToplevel?: boolean;
   publicPackages?: string[];

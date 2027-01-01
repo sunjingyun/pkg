@@ -187,6 +187,13 @@ as bytecode. A top-level glob over `node_modules` collects data files and leaves
 JavaScript selection to module resolution, `scripts`, and `includeModules`.
 Use `scripts` for dynamically loaded modules that the walker cannot discover.
 
+Use `"moduleAssets": { "@demo/data": ["locales/*.json"] }` under `pkg`
+to include data relative to each resolved copy of a dependency. This works
+with nested dependencies and pnpm stores. Each pattern must match eligible
+data in every resolved copy. Unresolved packages and missing matches fail
+the build. The build report lists package roots, versions and selected assets
+under `packages`. Use `includeModules` for dynamically selected dependencies.
+
 Files served to browsers or read as text need their original source. Name an
 application file literally in the top-level assets list, or use
 `sourceAllowlist` to authorize specific JS files matched by asset globs.

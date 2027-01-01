@@ -577,6 +577,45 @@ class Walker {
     });
   }
 
+  private packageRoots = new Map<string, Set<string>>();
+
+  private async collectPackageAssets(marker: Marker) {
+    if (!this.params.report && !this.params.moduleAssets) return;
+    const name = marker.config?.name;
+    if (marker.toplevel || !name) return;
+    const root = toNormalizedRealPath(marker.base);
+    const roots = this.packageRoots.get(name) ?? new Set<string>();
+    if (roots.has(root)) return;
+    roots.add(root);
+    this.packageRoots.set(name, roots);
+    const assets: string[] = [];
+    this.params.report?.packages.push({
+      name, version: marker.config?.version, root, assets,
+    });
+    const rules = this.params.moduleAssets;
+    if (!rules || !Object.prototype.hasOwnProperty.call(rules, name)) return;
+    const seen = new Set<string>();
+    for (const pattern of rules[name]) {
+      const matches = globSync(pattern, { cwd: root, absolute: true, dot: true, followSymbolicLinks: false });
+      let found = false;
+      for (const match of matches) {
+        const file = toNormalizedRealPath(match);
+        const relative = path.relative(root, file);
+        if (relative.startsWith('..' + path.sep) || path.isAbsolute(relative) ||
+            relative.split(path.sep).includes('node_modules') ||
+            isScript(file) || isDevelopmentFile(file) || this.ignored(file)) continue;
+        found = true;
+        if (seen.has(relative)) continue;
+        seen.add(relative);
+        assets.push(relative);
+        await this.appendBlobOrContent({
+          file, marker, store: STORE_CONTENT, reason: marker.configPath,
+        });
+      }
+      if (!found) throw new Error(`Missing module asset ${name}/${pattern} in ${root}`);
+    }
+  }
+
   async appendFilesFromConfig(marker: Marker) {
     const { config, configPath, base } = marker;
     const pkgConfig = config?.pkg;
@@ -780,6 +819,7 @@ class Walker {
       }
     }
 
+    await this.collectPackageAssets(marker);
     await this.appendFilesFromConfig(marker);
     marker.public = false;
 
@@ -1573,6 +1613,10 @@ class Walker {
       await this.step(tasks[i]);
     }
 
+    for (const name of Object.keys(params.moduleAssets ?? {})) {
+      if (!this.packageRoots.has(name))
+        throw new Error(`No resolved dependency for moduleAssets: ${name}`);
+    }
     return {
       symLinks: this.symLinks,
       records: this.records,

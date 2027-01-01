@@ -808,3 +808,23 @@ test('an exact dependency asset needs a source exception to ship raw JS', async 
   assert(allowedFiles[target][STORE_CONTENT]);
   assert.equal(allowedFiles[target].disclosure, 'allowlist');
 });
+
+test('moduleAssets collect data only and report missing files', async (t) => {
+  const { file, run, report } = fixture(t);
+  file('entry.js', 'require("dual")');
+  file('node_modules/dual/locale/en.json', {});
+  file('node_modules/dual/locale/private.js', 'module.exports = 1;');
+  const { records } = await run({ moduleAssets: { dual: ['locale/*'] } });
+  assert.equal(Object.keys(records).filter(name => name.endsWith('/private.js')).length, 0);
+  assert.deepEqual(report.packages.find(p => p.name === 'dual').assets, [path.join('locale', 'en.json')]);
+  for (const rule of ['../secrets', '/tmp/key', 'C:\\app\\key', '!*.js']) {
+    assert.throws(() => validatePkgConfig({ moduleAssets: { dual: [rule] } }), /moduleAssets/);
+  }
+});
+
+test('moduleAssets reject missing dependency instances and patterns', async (t) => {
+  const { run, file } = fixture(t);
+  file('entry.js', 'require("dual")');
+  await assert.rejects(run({ moduleAssets: { dual: ['missing/*.json'] } }), /Missing module asset/);
+  await assert.rejects(run({ moduleAssets: { unknown: ['data.json'] } }), /No resolved dependency/);
+});
